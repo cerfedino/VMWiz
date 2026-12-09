@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -521,7 +522,7 @@ func sshportalAuth(next http.Handler) http.Handler {
 			return
 		}
 		hdr := r.Header.Get("Authorization")
-		if hdr != "Bearer "+token {
+		if subtle.ConstantTimeCompare([]byte(hdr), []byte("Bearer "+token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
