@@ -17,6 +17,7 @@ import (
 	"git.sos.ethz.ch/vsos/vmwiz.vsos.ethz.ch/vmwiz-backend/confirmation"
 	"git.sos.ethz.ch/vsos/vmwiz.vsos.ethz.ch/vmwiz-backend/notifier"
 	"git.sos.ethz.ch/vsos/vmwiz.vsos.ethz.ch/vmwiz-backend/proxmox"
+	"git.sos.ethz.ch/vsos/vmwiz.vsos.ethz.ch/vmwiz-backend/ratelimit"
 	"git.sos.ethz.ch/vsos/vmwiz.vsos.ethz.ch/vmwiz-backend/storage"
 	"github.com/gorilla/mux"
 )
@@ -42,6 +43,14 @@ type rcrSubmitResponse struct {
 	Status             string   `json:"status"`
 	NeedsReviewReasons []string `json:"needsReviewReasons"`
 	Message            string   `json:"message"`
+}
+
+type rcrPendingResponse struct {
+	ID                 int64 `json:"id"`
+	NewCores           int32 `json:"newCores"`
+	NewRamGB           int32 `json:"newRamGB"`
+	NewDiskGB          int32 `json:"newDiskGB"`
+	NewSecondaryDiskGB int32 `json:"newSecondaryDiskGB"`
 }
 
 // rcrJSON is the JSON shape returned by the admin list endpoint. It mirrors
@@ -609,7 +618,7 @@ func addAllResourceChangeRoutes(r *mux.Router) {
 
 	// Submit endpoint, called by the SSH portal on behalf of an
 	// authenticated VM owner. Authenticated via shared bearer token.
-	r.Methods("POST").Path("/api/resourcechange").Handler(sshportalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	r.Methods("POST").Path("/api/resourcechange").Handler(ratelimit.PerIP(time.Second, 10, sshportalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body rcrSubmitBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			log.Printf("Error decoding resource change body: %v", err)
@@ -624,7 +633,35 @@ func addAllResourceChangeRoutes(r *mux.Router) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
-	})))
+	}))))
+
+	// SSH portal: look up the request awaiting approval for a VM.
+	r.Methods("GET").Path("/api/resourcechange/pending").Handler(ratelimit.PerIP(time.Second, 10, sshportalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		hostname := strings.TrimSpace(r.URL.Query().Get("vmHostname"))
+		if hostname == "" {
+			http.Error(w, "missing vmHostname", http.StatusBadRequest)
+			return
+		}
+		request, err := storage.DB.GetLatestPendingResourceChangeRequestForHostname(hostname)
+		if err != nil {
+			log.Printf("Failed to look up pending resource change request: %v", err)
+			http.Error(w, "Failed to look up pending request", http.StatusInternalServerError)
+			return
+		}
+		if request == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rcrPendingResponse{
+			ID:                 request.ID,
+			NewCores:           request.NewCores,
+			NewRamGB:           request.NewRamGb,
+			NewDiskGB:          request.NewDiskGb,
+			NewSecondaryDiskGB: request.NewSecondaryDiskGb,
+		})
+	}))))
 
 	// Admin: list all
 	r.Methods("GET").Path("/api/resourcechange").Subrouter().NewRoute().Handler(auth.CheckAuthenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -697,7 +734,7 @@ func addAllResourceChangeRoutes(r *mux.Router) {
 	}))))
 
 	// SSH portal: cancel pending request for a VM
-	r.Methods("POST").Path("/api/resourcechange/cancel").Handler(sshportalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	r.Methods("POST").Path("/api/resourcechange/cancel").Handler(ratelimit.PerIP(time.Second, 10, sshportalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body rcrCancelBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "Invalid request payload", http.StatusBadRequest)
@@ -710,6 +747,6 @@ func addAllResourceChangeRoutes(r *mux.Router) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(toRcrJSON(*rcr))
-	})))
+	}))))
 
 }
